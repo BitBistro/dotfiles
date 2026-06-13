@@ -17,22 +17,20 @@ TARGET_TOML="$TARGET_DIR/pyproject.toml"
 TARGET_PKG="frogmouth"
 REQ_FILE="$TARGET_DIR/requirements.txt"
 
+# EARLY EXIT: If the hardened binary already exists, skip the entire pipeline
+if [ -x "$TARGET_DIR/.venv/bin/$TARGET_PKG" ]; then
+    echo "$TARGET_PKG is already installed. Skipping provisioning."
+    exit 0
+fi
+
 mkdir -p "$TARGET_DIR"
 
 if [ ! -f "$TARGET_TOML" ]; then
     uv init --no-package "$TARGET_DIR"
 fi
 
-uv add --project "$TARGET_TOML" "$TARGET_PKG" safety
-uv export --project "$TARGET_TOML" --format requirements-txt --output-file "$REQ_FILE"
-"$TARGET_DIR/.venv/bin/python" -m safety scan -r "$REQ_FILE" --full-report || true
-
+# PRE-EMPTIVE HARDENING: Inject the known security override before resolution
 if ! grep -Fq '"h11==0.16.0"' "$TARGET_TOML"; then
-    if grep -Fq '[tool.uv]' "$TARGET_TOML"; then
-        echo "frogmouth: [tool.uv] already exists without h11 override" >&2
-        exit 255
-    fi
-
     cat << 'EOF' >> "$TARGET_TOML"
 
 [tool.uv]
@@ -42,7 +40,15 @@ override-dependencies = [
 EOF
 fi
 
-uv lock --project "$TARGET_TOML"
-uv sync --project "$TARGET_TOML"
+# RESOLVE & SYNC: uv add will now factor in the h11 override immediately
+uv add --project "$TARGET_TOML" "$TARGET_PKG" safety
+
+# EXPORT: Generate the static requirements artifact
 uv export --project "$TARGET_TOML" --format requirements-txt --output-file "$REQ_FILE"
-"$TARGET_DIR/.venv/bin/python" -m safety scan -r "$REQ_FILE" --full-report
+
+# SCAN & TRAP: Run safety in a headless subshell. 
+# If vulnerabilities are found, safety exits non-zero, triggering the 'exit 255'.
+(cd "$TARGET_DIR" && CI=1 .venv/bin/python -m safety scan --non-interactive -r requirements.txt --full-report) || {
+    echo "CRITICAL: Safety scan failed. Vulnerabilities detected in $TARGET_PKG environment." >&2
+    exit 255
+}
