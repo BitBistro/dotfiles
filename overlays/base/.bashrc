@@ -188,26 +188,27 @@ fi
 if [ "$color_prompt" = yes ]; then
     # Adds the git branch to your prompt
     if [ -z "$SKIP_GIT_PROMPT" ] && [ -x "/usr/bin/git" ]; then
-        git_branch_color="0m"
-        git_branch=""
-        git_dirty=""
+        _git_branch_color="0m"
+        _git_branch=""
+        _git_branch_fmt=""
+        _git_dirty=""
 
         # Based on https://github.com/jimeh/git-aware-prompt/blob/master/prompt.sh
         function find_git_branch() {
-            local branch
-            git_branch_color="0m"
-            git_branch=""
-            git_dirty=""
-            if branch=$(command git rev-parse --abbrev-ref HEAD 2> /dev/null); then
-                if [[ "$branch" == "master" || "$branch" == "HEAD"  || "$branch" == "main" ]]; then
-                    git_branch_color="33m"
+            _git_branch_color="0m"
+            _git_branch=""
+            _git_branch_fmt=""
+            _git_dirty=""
+            if _git_branch=$(command git rev-parse --abbrev-ref HEAD 2> /dev/null); then
+                if [[ "$_git_branch" == "master" || "$_git_branch" == "HEAD"  || "$_git_branch" == "main" ]]; then
+                    _git_branch_color="33m"
                 fi
                 local status
                 status=$(command git status --porcelain 2> /dev/null)
                 if [[ "$status" != "" ]]; then
-                    git_dirty="*"
+                    _git_dirty="*"
                 fi
-                git_branch=" ($branch)"
+                _git_branch_fmt=" ($_git_branch)"
             fi
         }
 
@@ -221,8 +222,8 @@ if [ "$color_prompt" = yes ]; then
     # Sets up a super fancy color prompt that includes the git variables. If git prompts are set the prompt will still be fine.
     PS1='${prompt_context:+"(\[\033[0m\]${prompt_context}\[\033[00m\]) "}'
     PS1="${PS1}"'\[\033[01;32m\]\u@\h\[\033[00m\]:\[\033[01;34m\]\w'
-    PS1="${PS1}"'\[\033[${git_branch_color}\]${git_branch}'
-    PS1="${PS1}"'\[\e[0;31m\]${git_dirty}\[\033[00m\]${git_branch:+" "}\$ '
+    PS1="${PS1}"'\[\033[${_git_branch_color}\]${_git_branch_fmt}'
+    PS1="${PS1}"'\[\e[0;31m\]${_git_dirty}\[\033[00m\]${_git_branch_fmt:+" "}\$ '
 else
     # set a fancy prompt (non-color, overwrite the one in /etc/profile)
     # but only if not SUDOing and have SUDO_PS1 set; then assume smart user.
