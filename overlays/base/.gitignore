@@ -12,6 +12,7 @@
 .idea
 .idea/*
 .idea-old
+.resume*
 .terraform.lock.hcl
 terraform/.terraform.lock.hcl
 .vscode
