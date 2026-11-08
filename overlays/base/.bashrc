@@ -181,7 +181,7 @@ resume() {
         fi
     fi
 
-    printf 'resuming from %s\n%s\n' "${_target:-.resume}" "$_cmd"
+    printf 'resuming from %s: %s\n' "${_target:-.resume}" "$_cmd"
     eval "$_cmd"
 }
 
