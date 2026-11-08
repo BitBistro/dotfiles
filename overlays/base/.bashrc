@@ -67,6 +67,123 @@ goto() {
     fi
 }
 
+resume() {
+    local _branch=""
+    local _use_branch=""
+    local _force=""
+    local _file=""
+    local _target=""
+    local _cmd=""
+    local _extra=""
+
+    if [[ "${1:-}" == "-s" || "${1:-}" == "--save" ]]; then
+        shift
+        if [ $# -eq 0 ] || [ -z "$*" ]; then
+            echo "usage: resume -s <command>" >&2
+            return 1
+        fi
+        if [ -n "${_git_branch:-}" ]; then
+            _file=".resume-${_git_branch//\//__}"
+            rm -f "$_file"
+            (umask 077 && printf '%s\n' "$*" > "$_file")
+            ln -sf "$_file" .resume
+        else
+            rm -f .resume
+            (umask 077 && printf '%s\n' "$*" > .resume)
+        fi
+        return 0
+    fi
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -f|--force)
+                _force=true
+                shift
+                ;;
+            -b|--branch)
+                _use_branch=true
+                shift
+                if [ $# -gt 0 ] && [[ "$1" != -* ]]; then
+                    _branch="$1"
+                    shift
+                fi
+                ;;
+            -fb|-bf)
+                _force=true
+                _use_branch=true
+                shift
+                if [ $# -gt 0 ] && [[ "$1" != -* ]]; then
+                    _branch="$1"
+                    shift
+                fi
+                ;;
+            -*)
+                echo "usage: resume [-s <command> | [-f] [-b [branch] | <branch>]]" >&2
+                return 1
+                ;;
+            *)
+                _use_branch=true
+                _branch="$1"
+                shift
+                ;;
+        esac
+    done
+
+    if [ -n "$_use_branch" ]; then
+        _branch="${_branch:-${_git_branch:-}}"
+        if [ -z "$_branch" ]; then
+            echo "resume: no branch specified and not on a git branch" >&2
+            return 1
+        fi
+        _file=".resume-${_branch//\//__}"
+        if [ -L "$_file" ] || [ ! -f "$_file" ]; then
+            echo "resume: $_file not found" >&2
+            return 1
+        fi
+        ln -sf "$_file" .resume
+    fi
+
+    if [ -L .resume ]; then
+        _target="$(readlink .resume)"
+        if [[ "$_target" != .resume-* || "$_target" == */* ]] || [ -L "$_target" ]; then
+            echo "resume: unsafe symlink target: $_target" >&2
+            return 1
+        fi
+    fi
+
+    if ! [[ -f .resume && -O .resume && "$(stat -L -c '%a' .resume 2>/dev/null)" = "600" ]]; then
+        echo "resume: .resume missing or failed ownership/permission check (expected 0600)" >&2
+        return 1
+    fi
+
+    if { IFS= read -r _cmd && { IFS= read -r _extra || [ -n "$_extra" ]; }; } < .resume; then
+        echo "resume: .resume must contain only a single line" >&2
+        return 1
+    fi
+
+    if [ -z "$_cmd" ]; then
+        echo "resume: .resume is empty" >&2
+        return 1
+    fi
+
+    if [ -z "$_force" ]; then
+        case "${_cmd%% *}" in
+            claude|codex|agy|opencode)
+                ;;
+            *)
+                echo "resume: command '${_cmd%% *}' not in allowlist (claude, codex, agy, opencode); pass -f to force" >&2
+                return 1
+                ;;
+        esac
+        if [[ "$_cmd" =~ [\;\&\|\<\>\$\`] ]]; then
+            echo "resume: command contains shell metacharacters; pass -f to force" >&2
+            return 1
+        fi
+    fi
+
+    eval "$_cmd"
+}
+
 # For device specific settings
 if [ -r "${HOME}/.env-local" ]; then
     # shellcheck source=/dev/null
@@ -183,7 +300,7 @@ if [ "$(id -u)" -eq 0 ]; then
     unset command_not_found_handle
 fi
 
-# Sets up the fancy or not so fanyc prompt
+# Sets up the fancy or not so fancy prompt
 
 if [ "$color_prompt" = yes ]; then
     # Adds the git branch to your prompt
@@ -199,12 +316,12 @@ if [ "$color_prompt" = yes ]; then
             _git_branch=""
             _git_branch_fmt=""
             _git_dirty=""
-            if _git_branch=$(command git rev-parse --abbrev-ref HEAD 2> /dev/null); then
+            if _git_branch=$(/usr/bin/git rev-parse --abbrev-ref HEAD 2> /dev/null); then
                 if [[ "$_git_branch" == "master" || "$_git_branch" == "HEAD"  || "$_git_branch" == "main" ]]; then
                     _git_branch_color="33m"
                 fi
                 local status
-                status=$(command git status --porcelain 2> /dev/null)
+                status=$(/usr/bin/git status --porcelain 2> /dev/null)
                 if [[ "$status" != "" ]]; then
                     _git_dirty="*"
                 fi
