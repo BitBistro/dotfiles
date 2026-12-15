@@ -95,7 +95,7 @@ case "$LEVEL" in
 esac
 
 if [ "$LEVEL" != "audit" ]; then
-    apt autoremove
+    apt -y autoremove
 fi
 
 exit 0
