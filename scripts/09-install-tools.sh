@@ -2,7 +2,7 @@
 set -e
 BASEDIR="$1"
 OSENV="$2"
-# FLAVOR="$3" — unused
+# FLAVOR="$3"  (unused)
 
 if [ "$OSENV" != "linux" ] && [ "$OSENV" != "darwin" ]; then
     exit 0

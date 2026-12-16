@@ -72,9 +72,9 @@ fi
 
 # 4. Reload and enable systemd user units if any changes occurred
 if [ "$service_changed" -eq 1 ] || [ "$dbus_changed" -eq 1 ]; then
+    # daemon-reload doubles as the probe for a reachable user session.
     if systemctl --user daemon-reload >/dev/null 2>&1; then
-        echo "Reloading systemd user daemon and enabling pass-secret-service..."
-        systemctl --user daemon-reload
+        echo "Reloaded systemd user daemon; enabling pass-secret-service..."
         systemctl --user enable --now pass-secret-service
     else
         echo "Systemd user session is not accessible. Skipping systemctl activation."
