@@ -1,0 +1,661 @@
+#!/bin/bash
+# gpg-keyring - inventory and extend an OpenPGP keyring with CNSA 1.0
+# subkeys (RSA-4096, P-384), manage gpg-agent sshcontrol + ~/.ssh/*.pub,
+# and unlock the agent for git signing and pass.
+#
+# Dry-run by default: every mutating command is printed, not executed.
+# Pass --apply to actually run it.
+#
+# The primary key comes from --key, else $GIT_SIGNINGKEY (sourced from
+# ~/.env-local if not already exported), matching the dotfiles convention.
+#
+# Invoked as `keys` (scripts/09-install-tools.sh installs that symlink),
+# it only runs `unlock [-n]`; .bashrc aliases git to `keys -n && git`.
+#
+# Runbook, findings, and decisions: ~/C/dev/PQC/README.md.
+set -euo pipefail
+
+APPLY=""
+KEY=""
+EXPIRE=""
+# One policy for every key type, for both 'add' and 'extend'.
+# NIST SP 800-57 Pt1 r5 Table 1 allows up to 3y for signing keys and
+# 2y for auth/encryption keys; 2y satisfies both.
+DEFAULT_PERIOD="2y"
+
+usage() {
+    cat <<'EOF'
+Usage: gpg-keyring [--apply] [--key FPR] [--expire WHEN] COMMAND [ARGS]
+       keys [-n]   (symlink: same as 'gpg-keyring unlock [-n]')
+
+Commands:
+  inventory                     Show every key/subkey, algorithm, CNSA status,
+                                sshcontrol state, and matching ~/.ssh/*.pub
+  backup DIR                    Export public, secret, and revocation material
+                                to DIR (mode 700). Prompts for passphrase.
+  add ALGO USAGE                Add a subkey. ALGO: rsa4096 | p384
+                                USAGE: auth | sign | encr
+  ssh-enable SUBKEYID NAME      Add subkey keygrip to sshcontrol and write
+                                ~/.ssh/NAME.pub
+  ssh-disable SUBKEYID          Disable the subkey in sshcontrol ('!' prefix).
+                                Leaves the .pub file in place.
+  expire SUBKEYID [WHEN]        Set subkey expiry (default: now). Reversible
+                                with another expire call; NOT a revocation.
+  extend [WHEN] [KEYID...]      Move expiry of the primary and subkeys.
+                                WHEN (default 2y):
+                                  Ny|Nm|Nw|Nd   N units from today
+                                  +Ny|+Nm|...   N units past current expiry
+                                  YYYY-MM-DD    absolute date
+                                  never
+                                No KEYID: primary + every subkey that is not
+                                expired, revoked, or disabled in sshcontrol.
+                                Warns past NIST SP 800-57 cryptoperiods
+                                (signing 3y, auth/encryption 2y).
+
+  strays                        List agent private keys with no public key in
+                                the keyring (leftovers, imported ssh keys)
+  delete-stray KEYGRIP          Quarantine a stray agent key: moved (not
+                                deleted) to <gnupghome>/quarantine/. Refuses
+                                keys in the keyring or listed in sshcontrol.
+  reencrypt FILE...             Re-encrypt .gpg files to the key's newest
+                                valid [E] subkey. Verifies round trip, keeps
+                                FILE.<timestamp>.bak. Plaintext never hits disk.
+
+  unlock [-n]                   Ensure the signing key (git) and the [E]
+                                subkey (pass) are cached in gpg-agent;
+                                prompt only for what is not. Replaces the
+                                old tools/bin/keys. -n forces a console
+                                pinentry (clears DISPLAY).
+
+Aliases: inv = inventory, keys = unlock
+
+Options:
+  --apply        Execute mutating commands (default is dry-run)
+  --key FPR      Primary key fingerprint (default: $GIT_SIGNINGKEY)
+  --expire WHEN  Expiry for 'add' (default: 2y, same policy as 'extend').
+                 Any gpg expire format: YYYY-MM-DD, 2y, never
+  -h, --help     Show this help
+EOF
+}
+
+die() { echo "error: $*" >&2; exit 1; }
+
+run() {
+    if [ -n "$APPLY" ]; then
+        echo "+ $*" >&2
+        "$@"
+    else
+        echo "DRY-RUN: $*" >&2
+    fi
+}
+
+gnupg_home() { gpgconf --list-dirs homedir; }
+sshcontrol_path() { echo "$(gnupg_home)/sshcontrol"; }
+
+load_key() {
+    if [ -z "$KEY" ]; then
+        if [ -z "${GIT_SIGNINGKEY:-}" ] && [ -r "$HOME/.env-local" ]; then
+            # shellcheck source=/dev/null
+            . "$HOME/.env-local"
+        fi
+        KEY="${GIT_SIGNINGKEY:-}"
+    fi
+}
+
+normalize_key() {
+    KEY="$(gpg --list-keys --with-colons "$KEY" | awk -F: '/^fpr/{print $10; exit}')"
+}
+
+resolve_key() {
+    load_key
+    [ -n "$KEY" ] || die "no key: pass --key FPR or set GIT_SIGNINGKEY"
+    gpg --list-secret-keys "$KEY" >/dev/null 2>&1 \
+        || die "no secret key for $KEY in $(gnupg_home)"
+    normalize_key
+}
+
+# For `keys`: never fail just because no usable signing key is configured
+# (fresh machine, no ~/.env-local yet). The git alias is `keys -n && git`,
+# so a hard failure here would block every git command. KEY stays empty
+# and unlock checks pass decryption only.
+resolve_key_soft() {
+    load_key
+    if [ -z "$KEY" ] || ! gpg --list-secret-keys "$KEY" >/dev/null 2>&1; then
+        KEY=""
+        return 0
+    fi
+    normalize_key
+}
+
+# Emit one tab-separated record per key:
+#   type keyid algo-id bits curve caps expires-epoch fpr keygrip validity
+# Empty fields are emitted as "-": tab is IFS whitespace, so `read`
+# would collapse an empty field and shift every later column.
+key_records() {
+    gpg --list-keys --with-colons --with-keygrip "$KEY" | awk -F: '
+        function z(v) { return v == "" ? "-" : v }
+        /^(pub|sub)/ { t=$1; v=$2; id=$5; algo=$4; bits=$3; caps=$12; ex=$7; curve=$17; next }
+        /^fpr/ && t  { fpr=$10; next }
+        /^grp/ && t  { printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", t, id, algo, bits, z(curve), z(caps), z(ex), fpr, $10, z(v); t="" }
+    '
+}
+
+# Look up a field for a subkey by (long or short) key id.
+sub_field() {
+    local id="$1" col="$2"
+    id="$(echo "$id" | tr '[:lower:]' '[:upper:]')"
+    key_records | awk -F'\t' -v id="$id" -v c="$col" \
+        '$1=="sub" && (substr($2, length($2)-length(id)+1) == id) {print $c; exit}'
+}
+
+algo_name() {
+    local algo="$1" bits="$2" curve="$3"
+    case "$algo" in
+        1|2|3) echo "rsa$bits" ;;
+        17)    echo "dsa$bits" ;;
+        16|20) echo "elg$bits" ;;
+        *)     if [ "$curve" != "-" ]; then echo "$curve"; else echo "algo$algo"; fi ;;
+    esac
+}
+
+cnsa_status() {
+    local algo="$1" bits="$2" curve="$3"
+    case "$algo" in
+        1|2|3)
+            if [ "$bits" -ge 3072 ]; then echo "CNSA1.0-ok"; else echo "below-3072"; fi ;;
+        18|19)
+            case "$curve" in
+                nistp384|nistp521) echo "CNSA1.0-ok" ;;
+                *) echo "not-approved" ;;
+            esac ;;
+        *) echo "not-approved" ;;
+    esac
+}
+
+sshcontrol_state() {
+    local grip="$1" f
+    f="$(sshcontrol_path)"
+    [ -f "$f" ] || { echo "-"; return; }
+    if grep -Eq "^[[:space:]]*${grip}([[:space:]]|$)" "$f"; then
+        echo "enabled"
+    elif grep -Eq "^[[:space:]]*!${grip}([[:space:]]|$)" "$f"; then
+        echo "disabled"
+    else
+        echo "-"
+    fi
+}
+
+pub_file_for() {
+    local keyid="$1" want f
+    want="$(gpg --export-ssh-key "${keyid}!" 2>/dev/null | awk '{print $2}')" || true
+    [ -n "$want" ] || { echo "-"; return; }
+    for f in "$HOME"/.ssh/*.pub; do
+        [ -f "$f" ] || continue
+        if awk '{print $2}' "$f" | grep -qxF "$want"; then
+            echo "${f/#$HOME/\~}"
+            return
+        fi
+    done
+    echo "-"
+}
+
+cmd_inventory() {
+    echo "Primary: $KEY"
+    echo "GnuPG:   $(gpg --version | head -1)"
+    echo "Home:    $(gnupg_home)"
+    echo
+    printf '%-4s %-17s %-10s %-7s %-11s %-12s %-9s %s\n' \
+        TYPE KEYID ALGO CAPS EXPIRES CNSA SSHCTL PUBFILE
+    local t id algo bits curve caps exp _fpr grip _v name status ssh pub expd
+    while IFS=$'\t' read -r t id algo bits curve caps exp _fpr grip _v; do
+        name="$(algo_name "$algo" "$bits" "$curve")"
+        status="$(cnsa_status "$algo" "$bits" "$curve")"
+        ssh="$(sshcontrol_state "$grip")"
+        pub="-"
+        if [[ "$caps" == *a* ]]; then pub="$(pub_file_for "$id")"; fi
+        expd="never"
+        if [ "$exp" != "-" ]; then
+            expd="$(date -d "@$exp" +%F)"
+            if [ "$exp" -le "$(date +%s)" ]; then expd="EXPIRED"; fi
+        fi
+        printf '%-4s %-17s %-10s %-7s %-11s %-12s %-9s %s\n' \
+            "$t" "$id" "$name" "$caps" "$expd" "$status" "$ssh" "$pub"
+    done < <(key_records)
+
+    local stray
+    stray="$(stray_grips)"
+    if [ -n "$stray" ]; then
+        echo
+        echo "Agent keys with no public key in the keyring (see 'strays'):"
+        printf '  %s\n' "${stray//$'\n'/$'\n'  }"
+    fi
+}
+
+# Keygrips the agent holds a private key for, minus every keygrip of every
+# key in the keyring (not just $KEY: a work keyring may hold several).
+stray_grips() {
+    local known
+    known="$(gpg --list-keys --with-colons --with-keygrip | awk -F: '/^grp/{print $10}')"
+    gpg-connect-agent 'keyinfo --list' /bye 2>/dev/null \
+        | awk '$1=="S"{print $3}' | grep -vxF "$known" || true
+}
+
+cmd_strays() {
+    local g info ssh f
+    for g in $(stray_grips); do
+        f="$(gnupg_home)/private-keys-v1.d/$g.key"
+        info="$(gpg-connect-agent "READKEY --format=ssh $g" /bye 2>/dev/null \
+            | awk '$1=="D"{print $2; exit}')"
+        ssh="$(sshcontrol_state "$g")"
+        printf '%s  %-12s sshcontrol:%-8s file:%s\n' "$g" "${info:-?}" "$ssh" \
+            "$(date -r "$f" +%F 2>/dev/null || echo '?')"
+    done
+}
+
+cmd_delete_stray() {
+    local g="${1:-}" f q
+    [ -n "$g" ] || die "delete-stray needs KEYGRIP"
+    g="$(echo "$g" | tr '[:lower:]' '[:upper:]')"
+    stray_grips | grep -qxF "$g" || die "$g is not a stray (in keyring, or unknown to agent)"
+    [ "$(sshcontrol_state "$g")" = "-" ] \
+        || die "$g is listed in sshcontrol (likely an ssh-add'ed key in use); remove that line first"
+    f="$(gnupg_home)/private-keys-v1.d/$g.key"
+    q="$(gnupg_home)/quarantine"
+    [ -f "$f" ] || die "missing $f"
+    local dest
+    dest="$q/$g.key.$(date +%Y%m%d%H%M%S)"
+    run install -d -m 700 "$q"
+    run mv "$f" "$dest"
+    run gpgconf --reload gpg-agent
+    echo "undo: mv '$dest' '$f' && gpgconf --reload gpg-agent" >&2
+}
+
+cmd_reencrypt() {
+    [ $# -gt 0 ] || die "reencrypt needs FILE..."
+    local f tmp before after
+    for f in "$@"; do
+        [ -f "$f" ] || die "no such file $f"
+        before="$(file_keyids "$f" | paste -sd, -)"
+        echo "$f: currently encrypted to ${before:-?}" >&2
+        if [ -z "$APPLY" ]; then
+            echo "DRY-RUN: gpg -d '$f' | gpg -e -r $KEY > tmp; verify; keep .bak; replace" >&2
+            continue
+        fi
+        tmp="$(mktemp "$f.reenc.XXXXXX")"
+        gpg -q -d "$f" | gpg -q --batch --yes -e -r "$KEY" -o "$tmp"
+        if ! cmp -s <(gpg -q -d "$f") <(gpg -q -d "$tmp"); then
+            rm -f "$tmp"
+            die "$f: round-trip mismatch; original untouched"
+        fi
+        cp -p "$f" "$f.$(date +%Y%m%d%H%M%S).bak"
+        chmod --reference="$f" "$tmp"
+        mv "$tmp" "$f"
+        after="$(file_keyids "$f" | paste -sd, -)"
+        echo "+ $f: now encrypted to $after (backup kept)" >&2
+    done
+}
+
+cmd_backup() {
+    local dir="${1:-}"
+    [ -n "$dir" ] || die "backup needs DIR"
+    local stamp short
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    short="${KEY: -16}"
+    if [ -z "$APPLY" ]; then
+        echo "DRY-RUN: would write $dir/${short}-${stamp}.{pub,sec,ssb}.asc and revocation cert" >&2
+        return
+    fi
+    install -d -m 700 "$dir"
+    (
+        umask 077
+        gpg --armor --export "$KEY" > "$dir/${short}-${stamp}.pub.asc"
+        gpg --armor --export-secret-keys "$KEY" > "$dir/${short}-${stamp}.sec.asc"
+        gpg --armor --export-secret-subkeys "$KEY" > "$dir/${short}-${stamp}.ssb.asc"
+        local rev
+        rev="$(gnupg_home)/openpgp-revocs.d/${KEY}.rev"
+        if [ -f "$rev" ]; then
+            cp "$rev" "$dir/${short}-${stamp}.rev"
+        else
+            echo "warning: no pre-generated revocation cert at $rev" >&2
+        fi
+    )
+    ls -l "$dir"/"${short}-${stamp}".*
+    echo "Move this directory OFFLINE. Do not commit it." >&2
+}
+
+cmd_add() {
+    local algo="${1:-}" usage="${2:-}" spec
+    case "$usage" in auth|sign|encr) ;; *) die "USAGE must be auth|sign|encr" ;; esac
+    case "$algo" in
+        rsa4096) spec="rsa4096" ;;
+        p384)
+            # Bare 'nistp384' means ECDH (encryption) to --quick-add-key;
+            # signing/auth needs the explicit '/ecdsa' suffix.
+            if [ "$usage" = "encr" ]; then spec="nistp384"; else spec="nistp384/ecdsa"; fi ;;
+        *) die "ALGO must be rsa4096|p384" ;;
+    esac
+    local exp pexp
+    exp="$(resolve_when "${EXPIRE:-$DEFAULT_PERIOD}" -)"
+    pexp="$(gpg --list-keys --with-colons "$KEY" | awk -F: '/^pub/{print $7; exit}')"
+    if [ -n "$pexp" ] && [ "$exp" != never ] && [ "$(date -d "$exp" +%s)" -gt "$pexp" ]; then
+        echo "warning: subkey would outlive the primary ($(date -d "@$pexp" +%F));" \
+             "run 'extend' on the primary too" >&2
+    fi
+    run gpg --quick-add-key "$KEY" "$spec" "$usage" "$exp"
+    if [ -n "$APPLY" ]; then
+        echo
+        echo "New subkey:"
+        key_records | tail -1 | awk -F'\t' '{printf "  keyid %s  keygrip %s\n", $2, $9}'
+    fi
+}
+
+cmd_ssh_enable() {
+    local id="${1:-}" name="${2:-}"
+    if [ -z "$id" ] || [ -z "$name" ]; then die "ssh-enable needs SUBKEYID NAME"; fi
+    local grip caps pubpath ctl
+    grip="$(sub_field "$id" 9)"
+    caps="$(sub_field "$id" 6)"
+    [ -n "$grip" ] || die "no subkey $id under $KEY"
+    [[ "$caps" == *a* ]] || die "subkey $id has no [A] capability (caps: $caps)"
+    ctl="$(sshcontrol_path)"
+    pubpath="$HOME/.ssh/${name%.pub}.pub"
+
+    case "$(sshcontrol_state "$grip")" in
+        enabled) echo "sshcontrol: $grip already enabled" ;;
+        disabled)
+            run cp -p "$ctl" "$ctl.$(date +%Y%m%d%H%M%S).bak"
+            run sed -i "s/^[[:space:]]*!${grip}/${grip}/" "$ctl" ;;
+        *)
+            [ -f "$ctl" ] && run cp -p "$ctl" "$ctl.$(date +%Y%m%d%H%M%S).bak"
+            if [ -n "$APPLY" ]; then
+                printf '# %s subkey %s added %s\n%s\n' "${name%.pub}" "$id" "$(date +%F)" "$grip" >> "$ctl"
+                chmod 600 "$ctl"
+                echo "+ appended $grip to $ctl" >&2
+            else
+                echo "DRY-RUN: append '$grip' to $ctl" >&2
+            fi ;;
+    esac
+
+    local new
+    new="$(gpg --export-ssh-key "${id}!")"
+    if [ -f "$pubpath" ]; then
+        if [ "$(awk '{print $2}' "$pubpath")" = "$(echo "$new" | awk '{print $2}')" ]; then
+            echo "$pubpath already matches"
+            return
+        fi
+        die "$pubpath exists with a different key; refusing to overwrite"
+    fi
+    if [ -n "$APPLY" ]; then
+        (umask 077; echo "$new" > "$pubpath")
+        echo "+ wrote $pubpath" >&2
+    else
+        echo "DRY-RUN: write $pubpath:" >&2
+        echo "  $new" >&2
+    fi
+}
+
+cmd_ssh_disable() {
+    local id="${1:-}" grip ctl
+    [ -n "$id" ] || die "ssh-disable needs SUBKEYID"
+    grip="$(sub_field "$id" 9)"
+    [ -n "$grip" ] || die "no subkey $id under $KEY"
+    ctl="$(sshcontrol_path)"
+    if [ "$(sshcontrol_state "$grip")" != "enabled" ]; then
+        echo "sshcontrol: $grip not enabled; nothing to do"
+        return
+    fi
+    run cp -p "$ctl" "$ctl.$(date +%Y%m%d%H%M%S).bak"
+    run sed -i -E "s/^[[:space:]]*(${grip})/!\\1/" "$ctl"
+}
+
+cmd_expire() {
+    local id="${1:-}" when="${2:-seconds=1}" sfpr
+    [ -n "$id" ] || die "expire needs SUBKEYID"
+    sfpr="$(sub_field "$id" 8)"
+    [ -n "$sfpr" ] || die "no subkey $id under $KEY"
+    run gpg --quick-set-expire "$KEY" "$when" "$sfpr"
+    echo "note: OpenPGP expiry does NOT stop gpg-agent serving it to SSH;" \
+         "use ssh-disable for that." >&2
+}
+
+# Resolve WHEN to an absolute YYYY-MM-DD (or "never") for a key whose
+# current expiry is $2 (epoch seconds, or "-" for none).
+resolve_when() {
+    local when="$1" cur="$2" base n unit
+    case "$when" in
+        never) echo never; return ;;
+        [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9])
+            date -d "$when" +%F >/dev/null 2>&1 || die "bad date '$when'"
+            echo "$when"; return ;;
+    esac
+    base="$(date +%F)"
+    if [[ "$when" == +* ]]; then
+        when="${when#+}"
+        [ "$cur" != "-" ] && base="$(date -d "@$cur" +%F)"
+    fi
+    [[ "$when" =~ ^([0-9]+)([ymwd])$ ]] \
+        || die "bad WHEN '$1' (use Ny, Nm, Nw, Nd, +Ny, YYYY-MM-DD, or never)"
+    n="${BASH_REMATCH[1]}"
+    case "${BASH_REMATCH[2]}" in
+        y) unit=years ;; m) unit=months ;; w) unit=weeks ;; d) unit=days ;;
+    esac
+    date -d "$base + $n $unit" +%F
+}
+
+is_when() {
+    [[ "$1" == never || "$1" =~ ^\+?[0-9]+[ymwd]$ || "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
+}
+
+cmd_extend() {
+    local when="$DEFAULT_PERIOD"
+    if [ $# -gt 0 ] && is_when "$1"; then when="$1"; shift; fi
+    local ids=("$@") rec t id caps exp fpr grip v new old note limit want
+    local -a targets=()
+
+    if [ ${#ids[@]} -eq 0 ]; then
+        while IFS= read -r rec; do
+            IFS=$'\t' read -r t id _ _ _ caps exp fpr grip v <<< "$rec"
+            if [[ "$v" == [erd] ]]; then
+                echo "skip $id: validity '$v' (expired/revoked/disabled)" >&2
+                continue
+            fi
+            # Validity can lag (trustdb); check the date directly too.
+            if [ "$exp" != "-" ] && [ "$exp" -le "$(date +%s)" ]; then
+                echo "skip $id: already expired; name it explicitly to revive" >&2
+                continue
+            fi
+            if [ "$t" = sub ] && [ "$(sshcontrol_state "$grip")" = disabled ]; then
+                echo "skip $id: disabled in sshcontrol (retiring); name it explicitly to extend" >&2
+                continue
+            fi
+            targets+=("$rec")
+        done < <(key_records)
+    else
+        for want in "${ids[@]}"; do
+            want="$(echo "$want" | tr '[:lower:]' '[:upper:]')"
+            rec="$(key_records | awk -F'\t' -v id="$want" \
+                'substr($2, length($2)-length(id)+1) == id || $8 == id {print; exit}')"
+            [ -n "$rec" ] || die "no key $want under $KEY"
+            targets+=("$rec")
+        done
+    fi
+
+    for rec in "${targets[@]}"; do
+        IFS=$'\t' read -r t id _ _ _ caps exp fpr grip v <<< "$rec"
+        new="$(resolve_when "$when" "$exp")"
+        old="never"; [ "$exp" != "-" ] && old="$(date -d "@$exp" +%F)"
+        note=""
+        if [ "$new" != never ] && [ "$exp" != "-" ] \
+            && [ "$(date -d "$new" +%s)" -lt "$exp" ]; then
+            note=" [SHORTENS]"
+        fi
+        # NIST SP 800-57 Pt1 r5 Table 1: private signature key 1-3y,
+        # private authentication key 1-2y, private key-transport key <2y.
+        if [ "$t" = pub ] || [[ "$caps" == *s* ]]; then limit=3; else limit=2; fi
+        if [ "$new" = never ] || [ "$(date -d "$new" +%s)" -gt "$(date -d "+$limit years" +%s)" ]; then
+            note="$note [exceeds NIST ${limit}y cryptoperiod]"
+        fi
+        echo "$t $id ($caps): $old -> $new$note" >&2
+        if [ "$t" = pub ]; then
+            run gpg --quick-set-expire "$KEY" "$new"
+        else
+            run gpg --quick-set-expire "$KEY" "$new" "$fpr"
+        fi
+    done
+    if [ -n "$APPLY" ]; then
+        echo "Re-publish the public key so others see the new dates:" \
+             "gpg --armor --export $KEY" >&2
+    fi
+}
+
+# --- unlock (replaces the old tools/bin/keys) ------------------------------
+# keys checked "is ANY key cached?" (keyinfo flag), which is true after one
+# ssh (auth subkey) even when git signing or pass still need a passphrase.
+# Checking specific keygrips is no better: gpg-agent can use a passphrase
+# cached for one subkey to unlock another while that key's keyinfo flag
+# still reads uncached (verified). So:
+#   1. fast path: keyinfo flag set for the signing keygrip OR the
+#      sentinel's [E] keygrip. Observed (GnuPG 2.4.7): a passphrase cached
+#      by unlocking either one makes the other usable without its own flag
+#      being set; an [A]-only cache (ssh) unlocks neither, so [A] is not
+#      counted. Worst case on a wrong guess: git/pass prompt as usual.
+#   2. otherwise probe the real operations with --pinentry-mode error.
+#   3. prompt only for the operation that failed.
+# Probes cost one S2K unprotect each (see README "S2K cost").
+UNLOCK_SENTINEL="local/keyring"
+
+agent_cached() {
+    [ -n "$1" ] || return 1
+    gpg-connect-agent "keyinfo $1" /bye 2>/dev/null \
+        | awk '$1=="S" && $2=="KEYINFO" {f=1; ok=($7=="1")} END {exit !(f && ok)}'
+}
+
+# Keygrip gpg signs with: newest valid signing-capable key.
+signing_grip() {
+    key_records | awk -F'\t' '$6 ~ /s/ && $10 !~ /[erd]/ {g=$9} END {print g}'
+}
+
+# Key IDs a file is encrypted to. --list-only reads the headers without
+# decrypting; --list-packets would decrypt (one S2K unprotect, ~0.9s here).
+file_keyids() {
+    gpg --batch --status-fd 1 --list-only --decrypt "$1" 2>/dev/null \
+        | awk '$2=="ENC_TO"{print $3}'
+}
+
+# Keygrips a file is encrypted to (no decryption).
+file_grips() {
+    local id
+    for id in $(file_keyids "$1"); do
+        gpg --list-keys --with-colons --with-keygrip "$id" 2>/dev/null \
+            | awk -F: -v id="$id" '/^(pub|sub)/{m=($5==id)} /^grp/ && m {print $10}'
+    done
+}
+
+flags_cached() {
+    local file="$1" g
+    # Signing grip first: if it hits, the file is never touched.
+    if [ -n "$KEY" ]; then
+        agent_cached "$(signing_grip)" && return 0
+    fi
+    for g in $(file_grips "$file"); do
+        agent_cached "$g" && return 0
+    done
+    return 1
+}
+
+# With no KEY (keys mode, nothing configured) there is no signing to check.
+can_sign() {
+    [ -n "$KEY" ] || return 0
+    echo | gpg --batch --quiet --pinentry-mode error --sign \
+        --local-user "$KEY" -o /dev/null 2>/dev/null
+}
+
+keys_usage() {
+    cat <<'EOF'
+Usage: keys [-n] [-h|--help]
+
+Make sure gpg-agent can sign (git) and decrypt (pass) without prompting;
+prompt only for what cannot. Same as 'gpg-keyring unlock [-n]'.
+
+Options:
+  -n          Clear the DISPLAY variable to force console pinentry prompt
+  -h, --help  Show this help message and exit
+EOF
+}
+
+can_decrypt() {
+    [ "$(gpg --batch --quiet --pinentry-mode error --decrypt "$1" 2>/dev/null)" = "unlocked" ]
+}
+
+cmd_unlock() {
+    if [ "${1:-}" = "-n" ]; then DISPLAY=; export DISPLAY; fi
+    local store file
+    store="${PASSWORD_STORE_DIR:-$HOME/.password-store}"
+    file="$store/$UNLOCK_SENTINEL.gpg"
+
+    # Fast path (cheap): agent flags say both keys are cached.
+    if [ -f "$file" ] && flags_cached "$file"; then
+        return 0
+    fi
+    # Slow path (accurate): both operations work without a prompt.
+    if [ -f "$file" ] && can_decrypt "$file" && can_sign; then
+        return 0
+    fi
+
+    if [ ! -f "$file" ]; then
+        echo "Creating unlock sentinel at $UNLOCK_SENTINEL..." >&2
+        echo "unlocked" | pass insert -e -f "$UNLOCK_SENTINEL" >/dev/null \
+            || die "failed to create sentinel in pass"
+    fi
+    if ! can_decrypt "$file"; then
+        [ "$(gpg --decrypt --quiet "$file" 2>/dev/null || true)" = "unlocked" ] \
+            || die "decrypt of $UNLOCK_SENTINEL failed (wrong passphrase?)"
+    fi
+    if ! can_sign; then
+        echo | gpg --quiet --sign --local-user "$KEY" -o /dev/null 2>/dev/null \
+            || die "signing test failed (wrong passphrase?)"
+    fi
+}
+
+# Invoked through the `keys` symlink: unlock only, old keys CLI.
+if [ "$(basename "$0")" = "keys" ]; then
+    case "${1:-}" in
+        ""|-n) ;;
+        -h|--help) keys_usage; exit 0 ;;
+        *) echo "Error: Unknown option: $1" >&2; keys_usage >&2; exit 1 ;;
+    esac
+    resolve_key_soft
+    cmd_unlock "$@"
+    exit 0
+fi
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --apply)  APPLY=1; shift ;;
+        --key)    KEY="${2:-}"; shift 2 ;;
+        --expire) EXPIRE="${2:-}"; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        --) shift; break ;;
+        -*) die "unknown option $1" ;;
+        *) break ;;
+    esac
+done
+
+[ $# -gt 0 ] || { usage; exit 1; }
+cmd="$1"; shift
+resolve_key
+
+case "$cmd" in
+    inventory|inv) cmd_inventory ;;
+    extend)      cmd_extend "$@" ;;
+    strays)      cmd_strays ;;
+    delete-stray) cmd_delete_stray "$@" ;;
+    reencrypt)   cmd_reencrypt "$@" ;;
+    unlock|keys) cmd_unlock "$@" ;;
+    backup)      cmd_backup "$@" ;;
+    add)         cmd_add "$@" ;;
+    ssh-enable)  cmd_ssh_enable "$@" ;;
+    ssh-disable) cmd_ssh_disable "$@" ;;
+    expire)      cmd_expire "$@" ;;
+    *) usage; exit 1 ;;
+esac

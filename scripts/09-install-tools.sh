@@ -49,11 +49,14 @@ require_file_executable /usr/bin/pinentry-tty   "install pinentry-tty"
 
 install -m 0755 "$TOOLS_SRC/bin/backup"   "$BIN_DIR/backup"
 install -m 0755 "$TOOLS_SRC/bin/pinentry" "$BIN_DIR/pinentry"
-install -m 0755 "$TOOLS_SRC/bin/keys"     "$BIN_DIR/keys"
+install -m 0755 "$TOOLS_SRC/bin/gpg-keyring" "$BIN_DIR/gpg-keyring"
 install -m 0755 "$TOOLS_SRC/bin/askpass"  "$BIN_DIR/askpass"
+# `keys` is gpg-keyring invoked by another name: it runs `unlock` only.
+# ln -f also replaces the regular-file keys from older installs.
+ln -sfn "$BIN_DIR/gpg-keyring" "$BIN_DIR/keys"
 echo "installed $BIN_DIR/backup"
 echo "installed $BIN_DIR/pinentry"
-echo "installed $BIN_DIR/keys"
+echo "installed $BIN_DIR/gpg-keyring (keys symlink)"
 echo "installed $BIN_DIR/askpass"
 
 # --- WSL-only: browser + desktop entry ---
