@@ -25,7 +25,7 @@ case "$LEVEL" in
         apt -y upgrade
         apt -y install aptitude aptitude-doc-en
         aptitude -y install "?and(?architecture(native),?or(~prequired))" bash-completion vim-nox git rsync pinentry-tty \
-                pinentry-curses_ gpg-agent sudo tasksel
+                pinentry-curses_ gpg-agent sudo tasksel make
     ;;
     "standard")
         aptitude -r install '?and(?architecture(native),?or(~prequired,~pimportant,~pstandard),?not(~v),?not(~slibs))' \
@@ -53,7 +53,7 @@ case "$LEVEL" in
     ;;
     "audit")
         EXPLICIT_LIST=(
-            aptitude aptitude-doc-en bash-completion vim-nox git rsync pinentry-tty gpg-agent sudo tasksel
+            aptitude aptitude-doc-en bash-completion vim-nox git rsync pinentry-tty gpg-agent sudo tasksel make
             bsd-mailx exim4-daemon-light patch zip unzip jq plocate neovim restic curl openssl
             bsdutils ncal rfkill wpasupplicant w3m parted bc dc kmod btrfs-progs tcpdump wget
             wodim busybox-static pinentry-fltk pass dbus dbus-user-session ripgrep tree yq gpg dos2unix whois

@@ -7,13 +7,36 @@ Personal dotfiles and system setup scripts for Linux (Debian/Ubuntu/Mint) and ma
 ```sh
 git clone git@github.com:BitBistro/dotfiles.git ~/C/dev/dotfiles
 cd ~/C/dev/dotfiles
-bin/run-scripts.sh
+bin/manage-deb-packages.sh            # base level; installs make
+bin/manage-deb-packages.sh standard   # first run only: packages the stages need
+make
 ```
 
-Pass `-y` to skip all confirmation prompts (non-interactive/CI use):
+`make` (the default goal, `all`) installs the `base` package level and then
+runs every stage non-interactively. It is shorthand for:
 
 ```sh
-bin/run-scripts.sh -y
+bin/manage-deb-packages.sh && bin/run-scripts.sh -y
+```
+
+| Target | What it runs |
+|--------|--------------|
+| `make` / `make all` | `packages` then `setup` |
+| `make packages [LEVEL=...]` | `bin/manage-deb-packages.sh $LEVEL` (default `base`) |
+| `make setup` | `bin/run-scripts.sh -y` |
+| `make audit` | `bin/manage-deb-packages.sh audit` |
+| `make lint` | `shellcheck` over `bin/`, `scripts/`, and `tools/bin/` |
+| `make help` | List the targets |
+
+The first run needs `standard` as well, because the stages depend on
+packages it installs (`restic`, `pinentry-fltk`, `jq`, `curl`). After that,
+`make` alone keeps a machine current.
+
+To run the stages interactively instead (confirm before starting, and
+preview the overlay rsync), call the dispatcher without `-y`:
+
+```sh
+bin/run-scripts.sh
 ```
 
 Machine-specific values (git identity, GPG key, backup repo) live in
@@ -45,7 +68,8 @@ the relevant `export` lines and re-run the pipeline).
 
 | Path | Purpose |
 |------|---------|
-| `bin/` | Entry-point scripts you run by hand: the pipeline dispatcher (`run-scripts.sh`) and the Debian package manager (`manage-deb-packages.sh`). |
+| `Makefile` | Shortcuts for the two `bin/` entry points (see [Bootstrap](#bootstrap)). |
+| `bin/` | Entry-point scripts: the pipeline dispatcher (`run-scripts.sh`) and the Debian package manager (`manage-deb-packages.sh`). |
 | `scripts/` | Numbered stages run by `bin/run-scripts.sh` in lexical order (see below). |
 | `overlays/` | Dotfiles rsynced into `$HOME` by `50-copyfiles.sh`. `base/` is always applied; OS-specific subdirs (e.g. `darwin/`) are layered on top. |
 | `tools/` | Vendored helper scripts installed to `~/.local/bin` by `scripts/09-install-tools.sh`: `askpass`, `backup`, `browser`, `gpg-keyring` (also installed as the `keys` symlink), `pinentry`. `tools/systemd/` holds the unit and D-Bus activation templates for `pass-secret-service`. |
@@ -99,9 +123,14 @@ successful rsync.
 
 Primary target is Debian (bare metal and under WSL). `bin/manage-deb-packages.sh`
 is actively maintained and takes a level argument (`base`, `standard`,
-`extra`, `audit`, `cleanup`, `zfs`, `kvm`):
+`extra`, `audit`, `cleanup`, `zfs`, `kvm`); with no argument it runs `base`.
+Levels are not cumulative, so install them in order on a new machine:
 
 ```sh
-bin/manage-deb-packages.sh extra
+make packages LEVEL=standard
+make packages LEVEL=extra
 ```
-This script is not called by the main pipeline; invoke it manually.
+
+`base` runs unattended; the other install levels let `aptitude` prompt
+before it changes anything. `audit` runs without root and
+lists manually installed packages that no level accounts for.
