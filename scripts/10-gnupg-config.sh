@@ -49,6 +49,13 @@ update_config_value "max-cache-ttl-ssh" "43200" "$HOME/.gnupg/gpg-agent.conf"
 
 update_config_value "pinentry-timeout" "60" "$HOME/.gnupg/gpg-agent.conf"
 
+# Fixed S2K count for private-key protection instead of auto-calibration,
+# which overshoots ~8x under WSL2 (366M octets = ~870ms per sign/decrypt).
+# 65011712 octets ~= 0.5M PBKDF2-HMAC-SHA1 iterations, ~250ms; well above
+# NIST SP 800-132's 1,000 minimum. Applies to keys on next `gpg --passwd`.
+# Rationale: ~/C/dev/PQC/README.md "S2K count: guidance and decision".
+update_config_value "s2k-count" "65011712" "$HOME/.gnupg/gpg-agent.conf"
+
 if [ -n "$LC_MESSAGES" ]; then
     update_config_value "lc-messages" "$LC_MESSAGES" "$HOME/.gnupg/gpg-agent.conf"
 fi
