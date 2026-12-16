@@ -396,7 +396,7 @@ cmd_create() {
     exp="$(resolve_when "${EXPIRE:-$DEFAULT_PERIOD}" -)"
 
     if [ -z "$APPLY" ]; then
-        echo "DRY-RUN: gpg --default-preference-list '$NEW_KEY_PREFS' --quick-gen-key '$uid' nistp384/ecdsa cert $exp" >&2
+        echo "DRY-RUN: gpg --yes --default-preference-list '$NEW_KEY_PREFS' --quick-gen-key '$uid' nistp384/ecdsa cert $exp" >&2
         for entry in "${NEW_KEY_SUBKEYS[@]}"; do
             read -r algo usage _name <<<"$entry"
             echo "DRY-RUN: gpg-keyring --key NEWFPR add $algo $usage" >&2
@@ -404,10 +404,11 @@ cmd_create() {
         return
     fi
 
-    echo "+ gpg --default-preference-list '$NEW_KEY_PREFS' --quick-gen-key '$uid' nistp384/ecdsa cert $exp" >&2
+    echo "+ gpg --yes --default-preference-list '$NEW_KEY_PREFS' --quick-gen-key '$uid' nistp384/ecdsa cert $exp" >&2
     # KEY_CREATED P <fpr> is the reliable way to learn the new fingerprint:
-    # the UID usually matches the old key too.
-    fpr="$(gpg --status-fd 1 --default-preference-list "$NEW_KEY_PREFS" \
+    # the UID usually matches the old key too. That is also why --yes is
+    # needed: without it gpg refuses with "A key for ... already exists".
+    fpr="$(gpg --yes --status-fd 1 --default-preference-list "$NEW_KEY_PREFS" \
         --quick-gen-key "$uid" nistp384/ecdsa cert "$exp" \
         | awk '$2=="KEY_CREATED" && $3=="P" {print $4}')"
     [ -n "$fpr" ] || die "key generation failed"
