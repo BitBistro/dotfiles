@@ -38,7 +38,9 @@ Two gotchas learned the hard way:
 - Don't push to `~/` directly; add to `overlays/base/` (or `overlays/$OSENV/`) and let `50-copyfiles.sh` sync.
 - Every script must have a `#!/bin/bash` (or `#!/bin/sh`) shebang -- shellcheck enforces this (SC2148).
 - Pipeline args (`BASEDIR`, `OSENV`, `FLAVOR`) that are not used by a script should be commented out rather than left as live assignments to avoid SC2034.
-- All scripts must pass `shellcheck` with zero warnings before committing.
+- All scripts must pass `shellcheck` with zero warnings before committing: run `make lint` (covers `bin/`, `scripts/`, and `tools/bin/`; `attic/` is archived and deliberately excluded).
+- Text files must be ASCII: no em dashes or smart quotes in code, comments, or docs.
+- This repo is public. Never commit personal details (employer names, Windows usernames, home paths like `/home/<user>`, hostnames, or real key fingerprints); use `$HOME` and placeholder values.
 
 ## Git commit conventions
 
