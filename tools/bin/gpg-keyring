@@ -33,6 +33,16 @@ Commands:
                                 sshcontrol state, and matching ~/.ssh/*.pub
   backup DIR                    Export public, secret, and revocation material
                                 to DIR (mode 700). Prompts for passphrase.
+  create [UID]                  Generate a new CNSA 1.0 key: P-384 certify-only
+                                primary plus P-384 [S], [E], [A] and RSA-4096
+                                [A] subkeys. UID default: "$GIT_USER_NAME
+                                <$GIT_USER_EMAIL>". Prompts for a passphrase.
+  cutover NEWFPR                Switch from --key (default $GIT_SIGNINGKEY) to
+                                NEWFPR: write ~/.ssh/id_ecdsa_p384.pub and
+                                id_rsa4096_routers.pub (old keys stay enabled),
+                                re-encrypt pass and the restic password file,
+                                set GIT_SIGNINGKEY in ~/.env-local and git
+                                user.signingkey. Prints the manual steps left.
   add ALGO USAGE                Add a subkey. ALGO: rsa4096 | p384
                                 USAGE: auth | sign | encr
   ssh-enable SUBKEYID NAME      Add subkey keygrip to sshcontrol and write
@@ -201,6 +211,13 @@ pub_file_for() {
 
 cmd_inventory() {
     echo "Primary: $KEY"
+    # Field 2 is validity (r = revoked, e = expired); field 10 is the
+    # user ID with ':' escaped as \x3a.
+    gpg --list-keys --with-colons "$KEY" | awk -F: '$1=="uid" {
+        tag = ($2=="r") ? " [revoked]" : ($2=="e") ? " [expired]" : ""
+        gsub(/\\x3a/, ":", $10)
+        printf "UID:     %s%s\n", $10, tag
+    }'
     echo "GnuPG:   $(gpg --version | head -1)"
     echo "Home:    $(gnupg_home)"
     echo
@@ -347,6 +364,133 @@ cmd_add() {
         echo "New subkey:"
         key_records | tail -1 | awk -F'\t' '{printf "  keyid %s  keygrip %s\n", $2, $9}'
     fi
+}
+
+# Algorithm preferences stamped into a new key: no 3DES, SHA-1, or
+# SHA-224 (GnuPG 2.4.7's default list includes all three). gpg's
+# showpref still prints 3DES and SHA1 as implicit fallbacks; check the
+# real list with: gpg --export FPR | gpg --list-packets | grep pref-
+NEW_KEY_PREFS="AES256 AES192 AES SHA512 SHA384 SHA256 ZLIB BZIP2 ZIP Uncompressed"
+
+# The subkey set every new key gets: one per role, all CNSA 1.0.
+# Format: ALGO USAGE SSH-PUB-NAME ("-" = no SSH).
+NEW_KEY_SUBKEYS=(
+    "p384 sign -"
+    "p384 encr -"
+    "p384 auth id_ecdsa_p384"
+    "rsa4096 auth id_rsa4096_routers"
+)
+
+cmd_create() {
+    local uid="${1:-}" exp fpr entry algo usage _name
+    if [ -z "$uid" ]; then
+        if [ -z "${GIT_USER_NAME:-}" ] && [ -r "$HOME/.env-local" ]; then
+            # shellcheck source=/dev/null
+            . "$HOME/.env-local"
+        fi
+        if [ -z "${GIT_USER_NAME:-}" ] || [ -z "${GIT_USER_EMAIL:-}" ]; then
+            die "no UID: pass 'Name <email>' or set GIT_USER_NAME and GIT_USER_EMAIL"
+        fi
+        uid="$GIT_USER_NAME <$GIT_USER_EMAIL>"
+    fi
+    exp="$(resolve_when "${EXPIRE:-$DEFAULT_PERIOD}" -)"
+
+    if [ -z "$APPLY" ]; then
+        echo "DRY-RUN: gpg --default-preference-list '$NEW_KEY_PREFS' --quick-gen-key '$uid' nistp384/ecdsa cert $exp" >&2
+        for entry in "${NEW_KEY_SUBKEYS[@]}"; do
+            read -r algo usage _name <<<"$entry"
+            echo "DRY-RUN: gpg-keyring --key NEWFPR add $algo $usage" >&2
+        done
+        return
+    fi
+
+    echo "+ gpg --default-preference-list '$NEW_KEY_PREFS' --quick-gen-key '$uid' nistp384/ecdsa cert $exp" >&2
+    # KEY_CREATED P <fpr> is the reliable way to learn the new fingerprint:
+    # the UID usually matches the old key too.
+    fpr="$(gpg --status-fd 1 --default-preference-list "$NEW_KEY_PREFS" \
+        --quick-gen-key "$uid" nistp384/ecdsa cert "$exp" \
+        | awk '$2=="KEY_CREATED" && $3=="P" {print $4}')"
+    [ -n "$fpr" ] || die "key generation failed"
+    KEY="$fpr"
+    for entry in "${NEW_KEY_SUBKEYS[@]}"; do
+        read -r algo usage _name <<<"$entry"
+        cmd_add "$algo" "$usage"
+    done
+    echo
+    cmd_inventory
+    echo
+    echo "New primary: $fpr"
+    echo "Next: gpg-keyring --apply --key $fpr backup DIR"
+    echo "      gpg-keyring cutover $fpr      (dry-run first)"
+}
+
+# Newest valid subkey of $KEY with capability $1 (s|e|a) and, optionally,
+# algorithm $2 (p384|rsa4096). Prints the key id, or nothing.
+find_subkey() {
+    key_records | awk -F'\t' -v cap="$1" -v a="${2:-}" '
+        $1=="sub" && $6 ~ cap && $10 !~ /[erd]/ &&
+        (a=="" || (a=="p384" && $5=="nistp384") || (a=="rsa4096" && $3<=3 && $4==4096)) {i=$2}
+        END {print i}'
+}
+
+cmd_cutover() {
+    local new="${1:-}" old="$KEY" entry algo usage name id file host restic role
+    [ -n "$new" ] || die "cutover needs NEWFPR"
+    gpg --list-secret-keys "$new" >/dev/null 2>&1 || die "no secret key for $new"
+    new="$(gpg --list-keys --with-colons "$new" | awk -F: '/^fpr/{print $10; exit}')"
+    [ "$new" != "$old" ] || die "NEWFPR is already the current key"
+    echo "Cutover: $old -> $new"
+
+    KEY="$new"
+    for role in s e a; do
+        [ -n "$(find_subkey "$role")" ] || die "$new has no valid [$role] subkey"
+    done
+
+    echo
+    echo "== SSH (old keys stay enabled until you retire them)"
+    for entry in "${NEW_KEY_SUBKEYS[@]}"; do
+        read -r algo usage name <<<"$entry"
+        [ "$usage" = "auth" ] || continue
+        id="$(find_subkey a "$algo")"
+        if [ -z "$id" ]; then echo "no $algo [A] subkey; skipping $name"; continue; fi
+        cmd_ssh_enable "$id" "$name"
+    done
+
+    echo
+    echo "== pass (re-encrypts the whole store)"
+    if command -v pass >/dev/null 2>&1 && [ -d "${PASSWORD_STORE_DIR:-$HOME/.password-store}" ]; then
+        run pass init "$new"
+    else
+        echo "no pass store; skipping"
+    fi
+
+    echo
+    echo "== restic password file"
+    host="${HOSTNAME:-$(hostname)}"
+    restic="${BACKUP_PASSWORD_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/restic-backup-${host}.gpg}"
+    if [ -f "$restic" ]; then cmd_reencrypt "$restic"; else echo "no $restic; skipping"; fi
+
+    echo
+    echo "== git signing key"
+    file="$HOME/.env-local"
+    if [ -f "$file" ] && grep -q '^export GIT_SIGNINGKEY=' "$file"; then
+        run cp -p "$file" "$file.$(date +%Y%m%d%H%M%S).bak"
+        run sed -i "s/^export GIT_SIGNINGKEY=.*/export GIT_SIGNINGKEY=\"$new\"/" "$file"
+    else
+        echo "add to $file: export GIT_SIGNINGKEY=\"$new\""
+    fi
+    run git config --global user.signingkey "$new"
+
+    echo
+    echo "== Manual steps left"
+    echo "1. Open a new shell (or export GIT_SIGNINGKEY=$new) and run: keys"
+    echo "2. Upload the public key to GitHub; keep the old one there so old"
+    echo "   signatures still verify:  gpg --armor --export $new"
+    echo "3. Add ~/.ssh/id_ecdsa_p384.pub and ~/.ssh/id_rsa4096_routers.pub to"
+    echo "   authorized_keys on every host, and test each one."
+    echo "4. Retire the old key once nothing uses it:"
+    echo "     gpg-keyring --apply --key $old ssh-disable SUBKEYID   (each [A])"
+    echo "     revoke: gpg --import $(gnupg_home)/openpgp-revocs.d/$old.rev"
 }
 
 cmd_ssh_enable() {
@@ -593,6 +737,15 @@ cmd_unlock() {
     store="${PASSWORD_STORE_DIR:-$HOME/.password-store}"
     file="$store/$UNLOCK_SENTINEL.gpg"
 
+    # No pass store yet (fresh machine): only signing can need a prompt,
+    # and with no KEY either there is nothing to unlock at all.
+    if [ ! -f "$store/.gpg-id" ]; then
+        can_sign && return 0
+        echo | gpg --quiet --sign --local-user "$KEY" -o /dev/null 2>/dev/null \
+            || die "signing test failed (wrong passphrase?)"
+        return 0
+    fi
+
     # Fast path (cheap): agent flags say both keys are cached.
     if [ -f "$file" ] && flags_cached "$file"; then
         return 0
@@ -643,7 +796,8 @@ done
 
 [ $# -gt 0 ] || { usage; exit 1; }
 cmd="$1"; shift
-resolve_key
+# create makes the key, so there is nothing to resolve yet.
+[ "$cmd" = "create" ] || resolve_key
 
 case "$cmd" in
     inventory|inv) cmd_inventory ;;
@@ -653,6 +807,8 @@ case "$cmd" in
     reencrypt)   cmd_reencrypt "$@" ;;
     unlock|keys) cmd_unlock "$@" ;;
     backup)      cmd_backup "$@" ;;
+    create)      cmd_create "$@" ;;
+    cutover)     cmd_cutover "$@" ;;
     add)         cmd_add "$@" ;;
     ssh-enable)  cmd_ssh_enable "$@" ;;
     ssh-disable) cmd_ssh_disable "$@" ;;
