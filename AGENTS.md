@@ -4,6 +4,10 @@ This file provides guidance to AI coding agents when working with code in this r
 
 See `README.md` for bootstrap, repo layout, stage ranges, machine-identity flow, overlay basics, and package install. This file only covers what's not there.
 
+## Pending maintainer tasks
+
+`internal/` is gitignored and local-only. Check it at the start of a session: each file there is a pending task with its own plan. Delete the file once the task is done.
+
 ## Running a single stage
 
 The pipeline dispatcher passes `BASEDIR OSENV FLAVOR` to every script. To iterate on one stage directly:
