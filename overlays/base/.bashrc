@@ -364,6 +364,19 @@ unset color_prompt SKIP_GIT_PROMPT HAS_BREW
 # shellcheck disable=SC2090
 export PS1
 
+# flip: toggle between the full prompt and a bare '$ ' (screen shares,
+# screenshots, copy-paste demos). PS1 is built once above, so swapping it
+# sticks; the git PROMPT_COMMAND hook keeps running either way.
+flip() {
+    if [[ -n ${_flip_ps1+x} ]]; then
+        PS1=$_flip_ps1
+        unset _flip_ps1
+    else
+        _flip_ps1=$PS1
+        PS1='\$ '
+    fi
+}
+
 if [ -z "$SKIP_GPG_AGENT" ] && type gpg-agent &>/dev/null; then
     GPG_TTY=$(tty)
     export GPG_TTY
