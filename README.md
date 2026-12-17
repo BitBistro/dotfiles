@@ -26,6 +26,8 @@ bin/manage-deb-packages.sh && bin/run-scripts.sh -y
 | `make setup` | `bin/run-scripts.sh -y` |
 | `make audit` | `bin/manage-deb-packages.sh audit` |
 | `make lint` | `shellcheck` over `bin/`, `scripts/`, and `tools/bin/` |
+
+GitHub Actions runs `make lint` on every push (`.github/workflows/lint.yml`).
 | `make help` | List the targets |
 
 The first run needs `standard` as well, because the stages depend on

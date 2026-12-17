@@ -1,0 +1,24 @@
+# Runs `make lint` (shellcheck over bin/, scripts/, tools/bin/) on every
+# push and pull request. GitHub-hosted runners are free for public repos.
+name: lint
+
+on:
+  push:
+  pull_request:
+
+# Read-only token: this job only checks out code and lints it.
+permissions:
+  contents: read
+
+jobs:
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      # Pinned to a commit, not a tag, so a moved tag cannot change what runs.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install shellcheck
+        run: command -v shellcheck || { sudo apt-get update && sudo apt-get install -y shellcheck; }
+      - name: shellcheck version
+        run: shellcheck --version
+      - name: make lint
+        run: make lint
