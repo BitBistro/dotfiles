@@ -49,10 +49,14 @@ if [ -x "$INSTALL_PATH" ]; then
     fi
 fi
 
-_DL="$(printf '%s\n' "$release_json" | "${JSON[@]}" ".assets[] | select(.name | endswith(\"linux_${_ARCH}.tar.gz\")) | .browser_download_url" | awk 'NR==1')"
+_ASSET=".assets[] | select(.name | endswith(\"linux_${_ARCH}.tar.gz\"))"
+_DL="$(printf '%s\n' "$release_json" | "${JSON[@]}" "$_ASSET | .browser_download_url" | awk 'NR==1')"
+# GitHub computes a sha256 digest for every release asset.
+_DIGEST="$(printf '%s\n' "$release_json" | "${JSON[@]}" "$_ASSET | .digest // empty" | awk 'NR==1')"
+_EXPECTED="${_DIGEST#sha256:}"
 
-if [ -z "$_DL" ]; then
-    echo "Could not find gh download URL for linux_${_ARCH}" >&2
+if [ -z "$_DL" ] || [ -z "$_DIGEST" ] || [ "$_DIGEST" = "$_EXPECTED" ]; then
+    echo "Could not find gh download URL and sha256 digest for linux_${_ARCH}" >&2
     exit 255
 fi
 
@@ -63,6 +67,11 @@ tar_tmp="$tmpdir/gh.tar.gz"
 echo "Updating gh to ${_LATEST_VER}"
 echo "Downloading $_DL"
 curl -fsSL "$_DL" -o "$tar_tmp" || exit 255
+_ACTUAL="$(sha256sum "$tar_tmp" | awk '{print $1}')"
+if [ "$_ACTUAL" != "$_EXPECTED" ]; then
+    echo "gh checksum mismatch: expected $_EXPECTED, got $_ACTUAL" >&2
+    exit 255
+fi
 
 tar -xzf "$tar_tmp" -C "$tmpdir" || exit 255
 

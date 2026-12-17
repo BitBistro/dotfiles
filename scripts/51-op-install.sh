@@ -19,11 +19,19 @@ esac
 INSTALL_DIR="$HOME/.local/bin"
 INSTALL_PATH="$INSTALL_DIR/op"
 
+# 1Password's CLI signing key, as given in its install docs
+# (gpg --receive-keys from keyserver.ubuntu.com; see 1password.dev/cli).
+# The zip ships op.sig; op is installed only if it verifies against this key.
+OP_SIGNING_FPR="3FEF9748469ADBE15DA7CA80AC2D62742012EA22"
+OP_KEY_URL="https://keyserver.ubuntu.com/pks/lookup?op=get&options=mr&search=0x${OP_SIGNING_FPR}"
+
 # Check dependencies
-if ! command -v unzip >/dev/null 2>&1; then
-    echo "missing dependency: unzip" >&2
-    exit 255
-fi
+for dep in unzip gpg; do
+    if ! command -v "$dep" >/dev/null 2>&1; then
+        echo "missing dependency: $dep" >&2
+        exit 255
+    fi
+done
 
 # Fetch release metadata from 1Password release history page
 release_html="$(curl -fsSL 'https://app-updates.agilebits.com/product_history/CLI2')" || exit 255
@@ -54,7 +62,23 @@ echo "Updating 1Password CLI to ${_LATEST_VER}"
 echo "Downloading $_DL"
 curl -fsSL "$_DL" -o "$zip_tmp" || exit 255
 
-unzip -q -o "$zip_tmp" op -d "$tmpdir" || exit 255
+unzip -q -o "$zip_tmp" op op.sig -d "$tmpdir" || exit 255
+
+# Verify in a throwaway keyring; never touch the user's.
+gnupg_tmp="$tmpdir/gnupg"
+install -d -m 700 "$gnupg_tmp"
+curl -fsSL "$OP_KEY_URL" | gpg -q --homedir "$gnupg_tmp" --import 2>/dev/null || {
+    echo "could not fetch 1Password signing key $OP_SIGNING_FPR" >&2
+    exit 255
+}
+# VALIDSIG's last field is the signing key's primary fingerprint.
+_SIGNER="$(gpg --homedir "$gnupg_tmp" --status-fd 1 --verify "$tmpdir/op.sig" "$tmpdir/op" 2>/dev/null \
+    | awk '$2 == "VALIDSIG" {print $NF}')" || true
+if [ "$_SIGNER" != "$OP_SIGNING_FPR" ]; then
+    echo "1Password CLI signature check failed (signer: ${_SIGNER:-none})" >&2
+    exit 255
+fi
+echo "Verified op signature from $OP_SIGNING_FPR"
 
 mkdir -p "$INSTALL_DIR"
 install -m 0755 "$tmpdir/op" "$INSTALL_PATH"
