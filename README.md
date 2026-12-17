@@ -1,6 +1,8 @@
 # dotfiles
 
-Personal dotfiles and system setup scripts for Linux (Debian/Ubuntu/Mint) and macOS.
+Personal dotfiles and system setup scripts. Maintained and tested on Debian
+(bare metal and WSL). macOS and Ubuntu code paths remain but are not
+maintained; the `darwin` overlay still applies on a Mac.
 
 ## Bootstrap
 
