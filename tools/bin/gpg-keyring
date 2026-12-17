@@ -26,7 +26,7 @@ DEFAULT_PERIOD="2y"
 usage() {
     cat <<'EOF'
 Usage: gpg-keyring [--apply] [--key FPR] [--expire WHEN] COMMAND [ARGS]
-       keys [-n]   (symlink: same as 'gpg-keyring unlock [-n]')
+       keys [-n|-l] (symlink: 'gpg-keyring unlock [-n]' or, with -l, 'lock')
 
 Commands:
   inventory                     Show every key/subkey, algorithm, CNSA status,
@@ -71,6 +71,10 @@ Commands:
                                 valid [E] subkey. Verifies round trip, keeps
                                 FILE.<timestamp>.bak. Plaintext never hits disk.
 
+  lock                          Forget every cached passphrase in gpg-agent
+                                (git signing, pass, and SSH). The next use
+                                prompts again. Runs immediately; undo with
+                                unlock.
   unlock [-n]                   Ensure the signing key (git) and the [E]
                                 subkey (pass) are cached in gpg-agent;
                                 prompt only for what is not. Replaces the
@@ -717,13 +721,15 @@ can_sign() {
 
 keys_usage() {
     cat <<'EOF'
-Usage: keys [-n] [-h|--help]
+Usage: keys [-n|-l] [-h|--help]
 
 Make sure gpg-agent can sign (git) and decrypt (pass) without prompting;
 prompt only for what cannot. Same as 'gpg-keyring unlock [-n]'.
 
 Options:
   -n          Clear the DISPLAY variable to force console pinentry prompt
+  -l          Lock instead: forget every cached passphrase (same as
+              'gpg-keyring lock')
   -h, --help  Show this help message and exit
 EOF
 }
@@ -771,10 +777,19 @@ cmd_unlock() {
     fi
 }
 
-# Invoked through the `keys` symlink: unlock only, old keys CLI.
+# Flush every cached passphrase. gpgconf --reload sends the agent SIGHUP,
+# which clears the whole cache (OpenPGP and SSH) and rereads its config;
+# keys stay on disk and the agent keeps running.
+cmd_lock() {
+    gpgconf --reload gpg-agent || die "could not reach gpg-agent"
+    echo "gpg-agent locked: next sign, decrypt, or ssh will prompt" >&2
+}
+
+# Invoked through the `keys` symlink: unlock (or -l: lock) only.
 if [ "$(basename "$0")" = "keys" ]; then
     case "${1:-}" in
         ""|-n) ;;
+        -l) cmd_lock; exit 0 ;;
         -h|--help) keys_usage; exit 0 ;;
         *) echo "Error: Unknown option: $1" >&2; keys_usage >&2; exit 1 ;;
     esac
@@ -798,11 +813,11 @@ done
 [ $# -gt 0 ] || { usage; exit 1; }
 cmd="$1"; shift
 case "$cmd" in
-    inventory|inv|extend|strays|delete-stray|reencrypt|unlock|keys|backup|create|cutover|add|ssh-enable|ssh-disable|expire) ;;
+    inventory|inv|extend|strays|delete-stray|reencrypt|unlock|keys|lock|backup|create|cutover|add|ssh-enable|ssh-disable|expire) ;;
     *) die "unknown command '$cmd' (gpg-keyring --help lists commands)" ;;
 esac
-# create makes the key, so there is nothing to resolve yet.
-[ "$cmd" = "create" ] || resolve_key
+# create makes the key and lock touches no key: nothing to resolve.
+case "$cmd" in create|lock) ;; *) resolve_key ;; esac
 
 case "$cmd" in
     inventory|inv) cmd_inventory ;;
@@ -811,6 +826,7 @@ case "$cmd" in
     delete-stray) cmd_delete_stray "$@" ;;
     reencrypt)   cmd_reencrypt "$@" ;;
     unlock|keys) cmd_unlock "$@" ;;
+    lock)        cmd_lock ;;
     backup)      cmd_backup "$@" ;;
     create)      cmd_create "$@" ;;
     cutover)     cmd_cutover "$@" ;;
