@@ -797,6 +797,10 @@ done
 
 [ $# -gt 0 ] || { usage; exit 1; }
 cmd="$1"; shift
+case "$cmd" in
+    inventory|inv|extend|strays|delete-stray|reencrypt|unlock|keys|backup|create|cutover|add|ssh-enable|ssh-disable|expire) ;;
+    *) die "unknown command '$cmd' (gpg-keyring --help lists commands)" ;;
+esac
 # create makes the key, so there is nothing to resolve yet.
 [ "$cmd" = "create" ] || resolve_key
 
@@ -814,5 +818,4 @@ case "$cmd" in
     ssh-enable)  cmd_ssh_enable "$@" ;;
     ssh-disable) cmd_ssh_disable "$@" ;;
     expire)      cmd_expire "$@" ;;
-    *) usage; exit 1 ;;
 esac
